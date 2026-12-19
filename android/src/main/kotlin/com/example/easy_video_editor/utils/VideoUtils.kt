@@ -2,6 +2,9 @@ package com.example.easy_video_editor.utils
 
 import android.content.Context
 import android.graphics.Bitmap
+import android.media.MediaCodecInfo
+import android.media.MediaCodecList
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import java.io.File
@@ -28,6 +31,9 @@ import kotlinx.coroutines.withContext
 import androidx.core.graphics.scale
 import com.otaliastudios.transcoder.Transcoder
 import com.otaliastudios.transcoder.TranscoderListener
+import com.otaliastudios.transcoder.common.ExactSize
+import com.otaliastudios.transcoder.resize.AtMostResizer
+import com.otaliastudios.transcoder.resize.Resizer
 import com.otaliastudios.transcoder.source.UriDataSource
 import com.otaliastudios.transcoder.strategy.DefaultAudioStrategy
 import com.otaliastudios.transcoder.strategy.DefaultVideoStrategy
@@ -120,7 +126,10 @@ class VideoUtils {
             return withContext(Dispatchers.Main) {
                 suspendCancellableCoroutine { continuation ->
                     // Define video compression strategy based on targetHeight
-                    val videoTrackStrategy = DefaultVideoStrategy.atMost(targetHeight).build()
+                    // atMost(targetHeight), raised to a size the device's encoder takes.
+                    val videoTrackStrategy = DefaultVideoStrategy.Builder(
+                        EncodableSizeResizer(AtMostResizer(targetHeight), defaultAvcEncoderCaps())
+                    ).build()
                     
                     // Configure audio strategy - always include audio for the simple version
                     val audioTrackStrategy = DefaultAudioStrategy.builder()
@@ -1231,6 +1240,89 @@ class VideoException : Exception {
 }
 
 data class VideoDimensions(val width: Int, val height: Int)
+
+/**
+ * [width]x[height] if the encoder takes it ([supported]: its
+ * `VideoCapabilities.isSizeSupported`), else the smallest size above it, the
+ * same shape, that it does. Each side steps by its alignment. Null when nothing
+ * up to [maxScale] times the height fits: the caller keeps the size, and the
+ * encoder's own error.
+ *
+ * A hardware encoder can have a floor: the Galaxy A17's c2.mtk.avc.encoder
+ * takes nothing under 160x128, so compressing a 160x120 clip failed to
+ * configure the encoder (BAD_VALUE) and `compressVideo` returned no output.
+ */
+internal fun smallestEncodableSize(
+    width: Int,
+    height: Int,
+    widthAlignment: Int,
+    heightAlignment: Int,
+    supported: (Int, Int) -> Boolean,
+    maxScale: Int = 4
+): VideoDimensions? {
+    require(width > 0 && height > 0) { "Video dimensions must be positive" }
+    if (supported(width, height)) return VideoDimensions(width, height)
+    val wStep = widthAlignment.coerceAtLeast(1)
+    val hStep = heightAlignment.coerceAtLeast(1)
+    fun alignUp(value: Int, step: Int) = (value + step - 1) / step * step
+    val aspect = width.toDouble() / height.toDouble()
+    var h = alignUp(height, hStep)
+    while (h <= height * maxScale) {
+        val w = alignUp((h * aspect).roundToInt().coerceAtLeast(width), wStep)
+        if (supported(w, h)) return VideoDimensions(w, h)
+        h += hStep
+    }
+    return null
+}
+
+/**
+ * The H.264 encoder the transcoder gets: it calls
+ * `MediaCodec.createEncoderByType`, which takes the first listed (by rank).
+ * Null if the list can't be read.
+ */
+internal fun defaultAvcEncoderCaps(): MediaCodecInfo.VideoCapabilities? = try {
+    val mime = MediaFormat.MIMETYPE_VIDEO_AVC
+    MediaCodecList(MediaCodecList.REGULAR_CODECS).codecInfos
+        .firstOrNull { info ->
+            info.isEncoder && info.supportedTypes.any { it.equals(mime, ignoreCase = true) }
+        }
+        ?.getCapabilitiesForType(mime)
+        ?.videoCapabilities
+} catch (e: Exception) {
+    null
+}
+
+/**
+ * [inner]'s size, raised by [smallestEncodableSize] when [encoder] refuses
+ * it. Laid out as `DefaultVideoStrategy` does: an [ExactSize] as is, else the
+ * major side along the input's longer one.
+ */
+internal class EncodableSizeResizer(
+    private val inner: Resizer,
+    private val encoder: MediaCodecInfo.VideoCapabilities?
+) : Resizer {
+    override fun getOutputSize(
+        inputSize: com.otaliastudios.transcoder.common.Size
+    ): com.otaliastudios.transcoder.common.Size {
+        val out = inner.getOutputSize(inputSize)
+        val caps = encoder ?: return out
+        val landscape = inputSize !is ExactSize || inputSize.width >= inputSize.height
+        val (width, height) = when {
+            out is ExactSize -> out.width to out.height
+            landscape -> out.major to out.minor
+            else -> out.minor to out.major
+        }
+        val fit = smallestEncodableSize(
+            width,
+            height,
+            caps.widthAlignment,
+            caps.heightAlignment,
+            caps::isSizeSupported
+        ) ?: return out
+        if (fit.width == width && fit.height == height) return out
+        return ExactSize(fit.width, fit.height)
+    }
+}
 
 data class FittedVideoFrame(
     val width: Int,
